@@ -288,3 +288,18 @@ def test_declared_name_in_wrong_namespace_is_reported():
     assert [v.code for v in found] == ["wrong-namespace"], found
     ok = payload.replace("tt:AnalyticsModule", "tan:AnalyticsModule")
     assert validate_body(_body(ok), finder, "GetAnalyticsModules") == []
+
+
+def test_same_name_admitted_by_a_wildcard_is_not_reported():
+    """tt:VideoSourceExtension has an ##other wildcard beside tt:Imaging, so
+    a vendor's own Imaging there is legal, not a misspelt namespace."""
+    from onvif_tt.runtime.response_validator import element_finder_for_services
+    finder = element_finder_for_services(("media",))
+    payload = (
+        f'<trt:GetVideoSourcesResponse><trt:VideoSources token="V" '
+        f'xmlns:v="urn:vendor"><tt:Framerate>25</tt:Framerate>'
+        f'<tt:Resolution><tt:Width>1</tt:Width><tt:Height>1</tt:Height>'
+        f'</tt:Resolution><tt:Extension><v:Imaging/></tt:Extension>'
+        f'</trt:VideoSources></trt:GetVideoSourcesResponse>')
+    found = validate_body(_body(payload), finder, "GetVideoSources")
+    assert not [v for v in found if v.code == "wrong-namespace"], found

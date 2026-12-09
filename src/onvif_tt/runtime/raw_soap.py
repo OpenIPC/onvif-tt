@@ -28,10 +28,16 @@ ANALYTICS_NS = "http://www.onvif.org/ver20/analytics/wsdl"
 class SoapFaultError(RuntimeError):
     """Raised when the device returns a SOAP 1.2 Fault envelope."""
 
-    def __init__(self, code: str | None, subcode: str | None, reason: str | None) -> None:
+    def __init__(self, code: str | None, subcode: str | None, reason: str | None,
+                 subcodes: tuple[str, ...] = ()) -> None:
         self.code = code
         self.subcode = subcode
         self.reason = reason
+        # Every Subcode/Value down the nested chain, outermost first. ONVIF
+        # names its specific fault one or two levels down (env:Sender /
+        # ter:InvalidArgVal / ter:NoConfig), so the first level alone often
+        # says only which family it is.
+        self.subcodes = subcodes or ((subcode,) if subcode else ())
         parts = [p for p in (
             f"Code={code}" if code else None,
             f"Subcode={subcode}" if subcode else None,
@@ -189,12 +195,18 @@ def raw_soap_call(dut: Any, service: str, body_xml: bytes,
         def _text(path: str) -> str | None:
             el = fault.find(path)
             return el.text if el is not None else None
+        chain: list[str] = []
+        sub = fault.find(f"{{{SOAP12_NS}}}Code/{{{SOAP12_NS}}}Subcode")
+        while sub is not None:
+            v = sub.find(f"{{{SOAP12_NS}}}Value")
+            if v is not None and v.text:
+                chain.append(v.text.strip())
+            sub = sub.find(f"{{{SOAP12_NS}}}Subcode")
         raise SoapFaultError(
             code=_text(f"{{{SOAP12_NS}}}Code/{{{SOAP12_NS}}}Value"),
-            subcode=_text(
-                f"{{{SOAP12_NS}}}Code/{{{SOAP12_NS}}}Subcode/{{{SOAP12_NS}}}Value"
-            ),
+            subcode=chain[0] if chain else None,
             reason=_text(f"{{{SOAP12_NS}}}Reason/{{{SOAP12_NS}}}Text"),
+            subcodes=tuple(chain),
         )
 
     body = root.find(f"{{{SOAP12_NS}}}Body")

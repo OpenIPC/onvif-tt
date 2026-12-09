@@ -161,7 +161,8 @@ def validate_element(node, zeep_type, operation: str, path: str,
     Appends to ``out``; never raises. An unrecognised child is skipped rather
     than reported — ONVIF's extension points make undeclared elements normal.
     The exception is a child whose local name IS declared here, in another
-    namespace: that is not an extension but the declared element misspelt,
+    namespace, in a type with no wildcard to admit it: that is not an
+    extension but the declared element misspelt,
     and skipping it is how a ``tt:AnalyticsModule`` sent where
     ``tan:AnalyticsModule`` was due passed -- the declared child, optional,
     was simply "absent", and a client binding the schema read an empty list
@@ -220,6 +221,11 @@ def validate_element(node, zeep_type, operation: str, path: str,
                 detail="attribute is declared use=\"required\" but absent",
             ))
 
+    # A wildcard may admit a foreign element of the same local name -- a
+    # vendor's own Imaging inside tt:VideoSourceExtension's ##other slot is
+    # legal -- so the misspelt-namespace case is only provable where the
+    # type has none.
+    has_wildcard = any(name == _ANY for name, _ in elements)
     by_local: dict[str, str] = {}
     for q in declared:
         by_local.setdefault(etree.QName(q).localname, q)
@@ -228,7 +234,8 @@ def validate_element(node, zeep_type, operation: str, path: str,
             continue  # comment / processing instruction
         sub = declared.get(child.tag)
         if sub is None:
-            hint = by_local.get(etree.QName(child).localname)
+            hint = (None if has_wildcard
+                    else by_local.get(etree.QName(child).localname))
             if hint:
                 out.append(SchemaViolation(
                     operation=operation,
