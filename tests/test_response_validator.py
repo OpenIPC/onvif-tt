@@ -267,3 +267,24 @@ def test_unresolvable_element_is_skipped():
     """No schema for it → no opinion about it, rather than a false alarm."""
     payload = '<Whatever xmlns="urn:vendor:private"><X/></Whatever>'
     assert validate_body(_body(payload), lambda q: None, "op") == []
+
+
+def test_declared_name_in_wrong_namespace_is_reported():
+    """OpenIPC/majestic#446: tt:AnalyticsModule where tan: is declared.
+
+    Not an extension -- the declared child under the wrong prefix. Skipping it
+    left an optional child "absent" and every check green, while a client
+    binding the schema read an empty module list.
+    """
+    from onvif_tt.runtime.response_validator import element_finder_for_services
+    finder = element_finder_for_services(("analytics",))
+    tan = "http://www.onvif.org/ver20/analytics/wsdl"
+    tt = "http://www.onvif.org/ver10/schema"
+    payload = (f'<tan:GetAnalyticsModulesResponse xmlns:tan="{tan}" '
+               f'xmlns:tt="{tt}"><tt:AnalyticsModule Name="m" '
+               f'Type="tt:CellMotionEngine"><tt:Parameters/></tt:AnalyticsModule>'
+               f'</tan:GetAnalyticsModulesResponse>')
+    found = validate_body(_body(payload), finder, "GetAnalyticsModules")
+    assert [v.code for v in found] == ["wrong-namespace"], found
+    ok = payload.replace("tt:AnalyticsModule", "tan:AnalyticsModule")
+    assert validate_body(_body(ok), finder, "GetAnalyticsModules") == []
