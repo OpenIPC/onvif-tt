@@ -98,6 +98,16 @@ def test_password_stays_with_the_device(device):
     assert device.seen == [("/away", None)]
 
 
+def test_only_the_configured_name_or_its_address_is_asked(device):
+    named = device.base.replace("127.0.0.1", "localhost") + "/a"
+    device.serve("/a")
+    # it resolves to the device now, and need not when the password is sent
+    assert "not on 127.0.0.1" in media._snapshot_fault(named, device.config)
+    assert device.seen == []
+    device.config.host = "localhost"
+    assert device.fault("/a") is None
+
+
 def test_redirect_within_the_device_is_followed(device):
     device.serve("/old", 302, {"Location": "/new"}, b"")
     device.serve("/new")

@@ -549,7 +549,9 @@ def _check_snapshot_destination(uri: str, device: str) -> None:
     """``uri`` is the device's own, and carries no login of its own.
 
     The device picks the address, so it must not be able to pick who is sent
-    the operator's password. A login inside the address would be used in place
+    the operator's password. That takes the configured name or an address of
+    it: another name, looked up here, could resolve elsewhere when the request
+    is made. A login inside the address would be used in place
     of the one under test.
     """
     try:
@@ -562,9 +564,10 @@ def _check_snapshot_destination(uri: str, device: str) -> None:
     if parts.username is not None or parts.password is not None:
         raise _SnapshotFault("the address carries a login of its own")
     device = device.strip("[]")
-    if host != device.lower() and not _addresses(host) & _addresses(device):
+    if host != device.lower() and host not in _addresses(device):
         raise _SnapshotFault(
-            f"the address is on {host}, not on {device}; not fetched")
+            f"the address is on {host}, not on {device}; not fetched "
+            f"(if {host} is the device's name, make it the --target)")
 
 
 def _offered_schemes(challenge: str) -> set[str]:
