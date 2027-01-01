@@ -748,41 +748,76 @@ def test_media2_has_h265_capable_profile(dut: DUT, spec) -> None:
 def test_media2_vsc_and_options_consistency(dut: DUT, spec) -> None:
     """MEDIA2.html#tc.MEDIA2-2-2-3 — VSC ↔ VSC OPTIONS CONSISTENCY.
 
-    For each VideoSourceConfiguration the device reports, its SourceToken
-    must appear in the VideoSourceConfigurationOptions.VideoSourceTokensAvailable
-    list (when present) and its Bounds must fall inside the BoundsRange.
+    For each VideoSourceConfiguration the device reports, the options asked
+    for *that configuration* must list its SourceToken and hold its Bounds.
+    Asked once without a token, as this test used to, the answer is about the
+    device as a whole: see LOCAL-MEDIA2-VSC-OPTIONS-GENERIC. The Rotation
+    steps of the procedure are not checked here.
     """
     configs = dut.media2.GetVideoSourceConfigurations() or []
     if not configs:
         pytest.skip("DUT has no VideoSourceConfigurations to check")
 
-    req = dut.media2.create_type("GetVideoSourceConfigurationOptions")
-    options = dut.media2.GetVideoSourceConfigurationOptions(req)
-    assert options is not None, "GetVideoSourceConfigurationOptions returned None"
-
-    available = set(getattr(options, "VideoSourceTokensAvailable", []) or [])
-    bounds_range = getattr(options, "BoundsRange", None)
-
     for cfg in configs:
-        src_token = getattr(cfg, "SourceToken", None)
-        if available and src_token and src_token not in available:
-            pytest.fail(
-                f"VSC SourceToken {src_token!r} not in "
-                f"VideoSourceTokensAvailable={sorted(available)}"
-            )
-        bounds = getattr(cfg, "Bounds", None)
-        if bounds is None or bounds_range is None:
+        req = dut.media2.create_type("GetVideoSourceConfigurationOptions")
+        req.ConfigurationToken = cfg.token
+        _assert_vsc_within_options(
+            cfg, dut.media2.GetVideoSourceConfigurationOptions(req))
+
+
+def _assert_vsc_within_options(cfg, options) -> None:
+    """``cfg``'s SourceToken and Bounds are among ``options``."""
+    assert options is not None, "GetVideoSourceConfigurationOptions returned None"
+    available = list(getattr(options, "VideoSourceTokensAvailable", None) or [])
+    assert cfg.SourceToken in available, (
+        f"{cfg.token}: SourceToken {cfg.SourceToken!r} not in "
+        f"VideoSourceTokensAvailable={available}"
+    )
+    bounds, ranges = cfg.Bounds, options.BoundsRange
+    for name, value, allowed in (
+        ("x", bounds.x, ranges.XRange),
+        ("y", bounds.y, ranges.YRange),
+        ("width", bounds.width, ranges.WidthRange),
+        ("height", bounds.height, ranges.HeightRange),
+    ):
+        assert allowed.Min <= value <= allowed.Max, (
+            f"{cfg.token}: Bounds.{name}={value} outside "
+            f"[{allowed.Min}, {allowed.Max}]"
+        )
+
+
+@register("LOCAL-MEDIA2-VSC-OPTIONS-GENERIC", profiles={"T"}, mandatory=False,
+          requires_services={"devicemgmt", "media2"},
+          tags={"local"})
+def test_media2_vsc_options_generic_and_by_profile(dut: DUT, spec) -> None:
+    """GetVideoSourceConfigurationOptions without a configuration.
+
+    media2.wsdl: "If a media profile is specified, the options shall be
+    compatible with that media profile. If no tokens are specified, the
+    options shall be considered generic for the device." So with no token
+    every configuration fits the answer, and with a profile that profile's
+    does. A camera with several lenses that answers about its first one is
+    one whose other sources a client takes for absent.
+    """
+    configs = dut.media2.GetVideoSourceConfigurations() or []
+    if not configs:
+        pytest.skip("DUT has no VideoSourceConfigurations to check")
+
+    generic = dut.media2.GetVideoSourceConfigurationOptions(
+        dut.media2.create_type("GetVideoSourceConfigurationOptions"))
+    for cfg in configs:
+        _assert_vsc_within_options(cfg, generic)
+
+    profiles = dut.media2.create_type("GetProfiles")
+    profiles.Type = ["VideoSource"]
+    for profile in dut.media2.GetProfiles(profiles) or []:
+        cfg = getattr(getattr(profile, "Configurations", None), "VideoSource", None)
+        if cfg is None:
             continue
-        xr = getattr(bounds_range, "XRange", None)
-        yr = getattr(bounds_range, "YRange", None)
-        if xr is not None:
-            assert xr.Min <= bounds.x <= xr.Max, (
-                f"VSC.Bounds.x={bounds.x} outside [{xr.Min}, {xr.Max}]"
-            )
-        if yr is not None:
-            assert yr.Min <= bounds.y <= yr.Max, (
-                f"VSC.Bounds.y={bounds.y} outside [{yr.Min}, {yr.Max}]"
-            )
+        req = dut.media2.create_type("GetVideoSourceConfigurationOptions")
+        req.ProfileToken = profile.token
+        _assert_vsc_within_options(
+            cfg, dut.media2.GetVideoSourceConfigurationOptions(req))
 
 
 @register("MEDIA2-2-2-4", profiles={"T"}, mandatory=False,
