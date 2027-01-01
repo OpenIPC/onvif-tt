@@ -16,15 +16,19 @@ advertises (media v10 for Profile S, media2 for Profile T).
 
 from __future__ import annotations
 
+import io
+import os
 import re
 import shutil
+import socket
 import subprocess
-from urllib.parse import urlsplit
+import time
+from urllib.parse import urljoin, urlsplit
 
 import pytest
 
 from ..registry import register
-from ..runtime.dut import DUT
+from ..runtime.dut import DUT, DUTConfig
 
 
 def _assert_rtsp_uri(uri: str, what: str) -> None:
@@ -524,6 +528,166 @@ def test_media_get_snapshot_uri(dut: DUT, spec) -> None:
     )
 
 
+#: No camera's JPEG comes near this; a body that does is not a snapshot.
+_SNAPSHOT_MAX_BYTES = 32 * 1024 * 1024
+#: Redirects followed for one snapshot, each to the device itself.
+_SNAPSHOT_MAX_REDIRECTS = 3
+
+
+class _SnapshotFault(Exception):
+    """Why a snapshot address is of no use to a client."""
+
+
+def _addresses(host: str) -> set[str]:
+    try:
+        return {info[4][0] for info in socket.getaddrinfo(host, None)}
+    except OSError:
+        return set()
+
+
+def _check_snapshot_destination(uri: str, device: str) -> None:
+    """``uri`` is the device's own, and carries no login of its own.
+
+    The device picks the address, so it must not be able to pick who is sent
+    the operator's password. That takes the configured name or an address of
+    it: another name, looked up here, could resolve elsewhere when the request
+    is made. A login inside the address would be used in place
+    of the one under test.
+    """
+    try:
+        parts = urlsplit(uri)
+        host, _ = parts.hostname, parts.port
+    except ValueError as exc:
+        raise _SnapshotFault("malformed address") from exc
+    if parts.scheme not in ("http", "https") or not host:
+        raise _SnapshotFault("not an http(s) address")
+    if parts.username is not None or parts.password is not None:
+        raise _SnapshotFault("the address carries a login of its own")
+    device = device.strip("[]")
+    if host != device.lower() and host not in _addresses(device):
+        raise _SnapshotFault(
+            f"the address is on {host}, not on {device}; not fetched "
+            f"(if {host} is the device's name, make it the --target)")
+
+
+def _offered_schemes(challenge: str) -> set[str]:
+    """Auth schemes named in a ``WWW-Authenticate`` value, lower case. Quoted
+    strings go first: a realm may say "Digest" without offering it."""
+    bare = re.sub(r'"(?:\\.|[^"\\])*"', '""', challenge)
+    return {m.lower() for m in
+            re.findall(r"(?:^|,)\s*([A-Za-z][\w-]*)(?=\s+[^\s=]|\s*(?:,|$))", bare)}
+
+
+def _snapshot_reply(uri: str, config: DUTConfig):
+    """GET ``uri`` the way a client does: bare, then with whichever HTTP
+    scheme the device challenges for. Returns ``(status, headers, body,
+    scheme)``, the scheme ``None`` when the device asked for nothing. Raises
+    :class:`_SnapshotFault` for an address not worth asking.
+    """
+    import requests
+    from requests.auth import HTTPBasicAuth, HTTPDigestAuth
+
+    deadline = time.monotonic() + 3 * config.timeout
+
+    # Not the SOAP session: nothing it carries may stand in for a credential.
+    # trust_env off for the same reason -- a .netrc would answer for the DUT --
+    # which also drops the operator's CA bundle, so that is put back.
+    with requests.Session() as http:
+        http.trust_env = False
+        http.verify = (os.environ.get("REQUESTS_CA_BUNDLE")
+                       or os.environ.get("CURL_CA_BUNDLE") or True)
+
+        def get(auth=None):
+            where = uri
+            for _ in range(_SNAPSHOT_MAX_REDIRECTS + 1):
+                _check_snapshot_destination(where, config.host)
+                with http.get(where, auth=auth, timeout=config.timeout,
+                              allow_redirects=False, stream=True) as resp:
+                    if resp.is_redirect:
+                        where = urljoin(where, resp.headers["Location"])
+                        continue
+                    body = bytearray()
+                    if resp.status_code == 200:
+                        for chunk in resp.iter_content(65536):
+                            body += chunk
+                            if len(body) > _SNAPSHOT_MAX_BYTES:
+                                raise _SnapshotFault("the body does not end")
+                            if time.monotonic() > deadline:
+                                raise _SnapshotFault("the download took too long")
+                    return resp.status_code, resp.headers, bytes(body)
+            raise _SnapshotFault("too many redirects")
+
+        status, headers, body = get()
+        if status != 401:
+            return status, headers, body, None
+        offered = _offered_schemes(headers.get("WWW-Authenticate", ""))
+        if "digest" in offered:
+            return *get(HTTPDigestAuth(config.user, config.password)), "Digest"
+        if "basic" in offered:
+            # In the clear over http, as the clients this stands for send it.
+            return *get(HTTPBasicAuth(config.user, config.password)), "Basic"
+        return status, headers, body, None
+
+
+def _snapshot_fault(uri: str, config: DUTConfig) -> str | None:
+    """What keeps a client from showing ``uri``, or ``None``. Never quotes the
+    address: it may hold a login or a token, and this goes into a report."""
+    import requests
+    from PIL import Image
+
+    try:
+        status, headers, body, scheme = _snapshot_reply(uri, config)
+    except _SnapshotFault as exc:
+        return str(exc)
+    except requests.RequestException as exc:
+        return f"no reply: {type(exc).__name__}"
+    how = f"{scheme} with the ONVIF credentials" if scheme else "no credentials asked"
+    if status != 200:
+        return f"answered {status} ({how})"
+    try:
+        with Image.open(io.BytesIO(body), formats=["JPEG"]) as picture:
+            picture.load()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        return (f"not a JPEG that decodes: {headers.get('Content-Type')}, "
+                f"{len(body)} bytes, {type(exc).__name__}")
+    return None
+
+
+@register("LOCAL-MEDIA-S-SNAPSHOT-FETCH", profiles={"S"}, mandatory=False,
+          requires_services={"devicemgmt", "media"},
+          tags={"local", "network", "auth"})
+def test_media_snapshot_opens_with_onvif_credentials(dut: DUT, spec) -> None:
+    """Every GetSnapshotUri address yields a JPEG to the ONVIF user.
+
+    A client has one set of credentials and uses it for both. A device that
+    keeps its ONVIF users apart from its web users can hand out an address
+    those users cannot open: the client signs in, lists the profiles and
+    shows no picture (OpenIPC/majestic#496).
+    """
+    from zeep.exceptions import Fault
+
+    seen: dict[str, str] = {}
+    for profile in dut.media.GetProfiles() or []:
+        try:
+            reply = dut.media.GetSnapshotUri(profile.token)
+        except Fault:
+            # IncompleteConfiguration is the answer for a profile without
+            # video, and for no other.
+            if (profile.VideoSourceConfiguration is None
+                    or profile.VideoEncoderConfiguration is None):
+                continue
+            raise
+        uri = getattr(reply, "Uri", "") or ""
+        if uri:
+            seen.setdefault(uri, profile.token)
+    if not seen:
+        pytest.skip("DUT does not provide a snapshot URI")
+
+    faults = {token: _snapshot_fault(uri, dut.config) for uri, token in seen.items()}
+    failures = [f"{token}: {fault}" for token, fault in faults.items() if fault]
+    assert not failures, "snapshots a client cannot show:\n  - " + "\n  - ".join(failures)
+
+
 # ---------------------------------------------------------------------------
 # Profile T — Media2 service tests
 # ---------------------------------------------------------------------------
@@ -690,41 +854,76 @@ def test_media2_has_h265_capable_profile(dut: DUT, spec) -> None:
 def test_media2_vsc_and_options_consistency(dut: DUT, spec) -> None:
     """MEDIA2.html#tc.MEDIA2-2-2-3 — VSC ↔ VSC OPTIONS CONSISTENCY.
 
-    For each VideoSourceConfiguration the device reports, its SourceToken
-    must appear in the VideoSourceConfigurationOptions.VideoSourceTokensAvailable
-    list (when present) and its Bounds must fall inside the BoundsRange.
+    For each VideoSourceConfiguration the device reports, the options asked
+    for *that configuration* must list its SourceToken and hold its Bounds.
+    Asked once without a token, as this test used to, the answer is about the
+    device as a whole: see LOCAL-MEDIA2-VSC-OPTIONS-GENERIC. The Rotation
+    steps of the procedure are not checked here.
     """
     configs = dut.media2.GetVideoSourceConfigurations() or []
     if not configs:
         pytest.skip("DUT has no VideoSourceConfigurations to check")
 
-    req = dut.media2.create_type("GetVideoSourceConfigurationOptions")
-    options = dut.media2.GetVideoSourceConfigurationOptions(req)
-    assert options is not None, "GetVideoSourceConfigurationOptions returned None"
-
-    available = set(getattr(options, "VideoSourceTokensAvailable", []) or [])
-    bounds_range = getattr(options, "BoundsRange", None)
-
     for cfg in configs:
-        src_token = getattr(cfg, "SourceToken", None)
-        if available and src_token and src_token not in available:
-            pytest.fail(
-                f"VSC SourceToken {src_token!r} not in "
-                f"VideoSourceTokensAvailable={sorted(available)}"
-            )
-        bounds = getattr(cfg, "Bounds", None)
-        if bounds is None or bounds_range is None:
+        req = dut.media2.create_type("GetVideoSourceConfigurationOptions")
+        req.ConfigurationToken = cfg.token
+        _assert_vsc_within_options(
+            cfg, dut.media2.GetVideoSourceConfigurationOptions(req))
+
+
+def _assert_vsc_within_options(cfg, options) -> None:
+    """``cfg``'s SourceToken and Bounds are among ``options``."""
+    assert options is not None, "GetVideoSourceConfigurationOptions returned None"
+    available = list(getattr(options, "VideoSourceTokensAvailable", None) or [])
+    assert cfg.SourceToken in available, (
+        f"{cfg.token}: SourceToken {cfg.SourceToken!r} not in "
+        f"VideoSourceTokensAvailable={available}"
+    )
+    bounds, ranges = cfg.Bounds, options.BoundsRange
+    for name, value, allowed in (
+        ("x", bounds.x, ranges.XRange),
+        ("y", bounds.y, ranges.YRange),
+        ("width", bounds.width, ranges.WidthRange),
+        ("height", bounds.height, ranges.HeightRange),
+    ):
+        assert allowed.Min <= value <= allowed.Max, (
+            f"{cfg.token}: Bounds.{name}={value} outside "
+            f"[{allowed.Min}, {allowed.Max}]"
+        )
+
+
+@register("LOCAL-MEDIA2-VSC-OPTIONS-GENERIC", profiles={"T"}, mandatory=False,
+          requires_services={"devicemgmt", "media2"},
+          tags={"local"})
+def test_media2_vsc_options_generic_and_by_profile(dut: DUT, spec) -> None:
+    """GetVideoSourceConfigurationOptions without a configuration.
+
+    media2.wsdl: "If a media profile is specified, the options shall be
+    compatible with that media profile. If no tokens are specified, the
+    options shall be considered generic for the device." So with no token
+    every configuration fits the answer, and with a profile that profile's
+    does. A camera with several lenses that answers about its first one is
+    one whose other sources a client takes for absent.
+    """
+    configs = dut.media2.GetVideoSourceConfigurations() or []
+    if not configs:
+        pytest.skip("DUT has no VideoSourceConfigurations to check")
+
+    generic = dut.media2.GetVideoSourceConfigurationOptions(
+        dut.media2.create_type("GetVideoSourceConfigurationOptions"))
+    for cfg in configs:
+        _assert_vsc_within_options(cfg, generic)
+
+    profiles = dut.media2.create_type("GetProfiles")
+    profiles.Type = ["VideoSource"]
+    for profile in dut.media2.GetProfiles(profiles) or []:
+        cfg = getattr(getattr(profile, "Configurations", None), "VideoSource", None)
+        if cfg is None:
             continue
-        xr = getattr(bounds_range, "XRange", None)
-        yr = getattr(bounds_range, "YRange", None)
-        if xr is not None:
-            assert xr.Min <= bounds.x <= xr.Max, (
-                f"VSC.Bounds.x={bounds.x} outside [{xr.Min}, {xr.Max}]"
-            )
-        if yr is not None:
-            assert yr.Min <= bounds.y <= yr.Max, (
-                f"VSC.Bounds.y={bounds.y} outside [{yr.Min}, {yr.Max}]"
-            )
+        req = dut.media2.create_type("GetVideoSourceConfigurationOptions")
+        req.ProfileToken = profile.token
+        _assert_vsc_within_options(
+            cfg, dut.media2.GetVideoSourceConfigurationOptions(req))
 
 
 @register("MEDIA2-2-2-4", profiles={"T"}, mandatory=False,
