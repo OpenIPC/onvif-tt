@@ -36,6 +36,7 @@ dependencies = [
     "pytest-xdist>=3",
     "pydantic>=2",
     "reportlab>=4",
+    "pillow>=9",
 ]
 
 [project.urls]
