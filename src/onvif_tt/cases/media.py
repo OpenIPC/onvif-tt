@@ -524,6 +524,64 @@ def test_media_get_snapshot_uri(dut: DUT, spec) -> None:
     )
 
 
+def _snapshot_reply(uri: str, user: str, password: str, timeout: float):
+    """GET ``uri`` the way a client does: bare, then with whichever HTTP
+    scheme the device challenges for. Returns ``(response, scheme)``, the
+    scheme ``None`` when the device asked for nothing.
+    """
+    import requests
+    from requests.auth import HTTPBasicAuth, HTTPDigestAuth
+
+    # Not the SOAP session: nothing it carries may stand in for a credential.
+    # trust_env off for the same reason -- a .netrc would answer for the DUT.
+    with requests.Session() as http:
+        http.trust_env = False
+        bare = http.get(uri, timeout=timeout)
+        if bare.status_code != 401:
+            return bare, None
+        offered = bare.headers.get("WWW-Authenticate", "").lower()
+        if "digest" in offered:
+            scheme, auth = "Digest", HTTPDigestAuth(user, password)
+        elif "basic" in offered:
+            scheme, auth = "Basic", HTTPBasicAuth(user, password)
+        else:
+            return bare, None
+        return http.get(uri, auth=auth, timeout=timeout), scheme
+
+
+@register("LOCAL-MEDIA-S-SNAPSHOT-FETCH", profiles={"S"}, mandatory=False,
+          requires_services={"devicemgmt", "media"},
+          tags={"local", "network", "auth"})
+def test_media_snapshot_opens_with_onvif_credentials(dut: DUT, spec) -> None:
+    """Every GetSnapshotUri address yields a JPEG to the ONVIF user.
+
+    A client has one set of credentials and uses it for both. A device that
+    keeps its ONVIF users apart from its web users can hand out an address
+    those users cannot open: the client signs in, lists the profiles and
+    shows no picture (OpenIPC/majestic#496).
+    """
+    seen: dict[str, str] = {}
+    for profile in dut.media.GetProfiles() or []:
+        uri = getattr(dut.media.GetSnapshotUri(profile.token), "Uri", "") or ""
+        if uri:
+            seen.setdefault(uri, profile.token)
+    if not seen:
+        pytest.skip("DUT does not provide a snapshot URI")
+
+    failures = []
+    for uri, token in seen.items():
+        resp, scheme = _snapshot_reply(
+            uri, dut.config.user, dut.config.password, dut.config.timeout)
+        how = f"{scheme} with the ONVIF credentials" if scheme else "no credentials asked"
+        if resp.status_code != 200:
+            failures.append(f"{token}: {uri} answered {resp.status_code} ({how})")
+        elif not resp.content.startswith(b"\xff\xd8\xff"):
+            failures.append(
+                f"{token}: {uri} is not a JPEG: "
+                f"{resp.headers.get('Content-Type')}, {len(resp.content)} bytes")
+    assert not failures, "snapshots a client cannot show:\n  - " + "\n  - ".join(failures)
+
+
 # ---------------------------------------------------------------------------
 # Profile T — Media2 service tests
 # ---------------------------------------------------------------------------
